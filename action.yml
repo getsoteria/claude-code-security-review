@@ -1,3 +1,10 @@
+# getsoteria fork of anthropics/claude-code-security-review.
+# Branch gap-oauth-patch is based on upstream SHA
+# 0c6a49f1fa56a1d472575da86a94dbc1edb78eda. Modifications are limited to
+# the auth preflights: ANTHROPIC_API_KEY OR CLAUDE_CODE_OAUTH_TOKEN is
+# accepted; fail closed when neither is set. Any other divergence from
+# upstream is a defect. Upgrade path: merge a newer upstream SHA into this
+# branch, keep the auth patches, re-pin the new commit SHA downstream.
 name: 'Claude Code Security Reviewer'
 description: 'AI-powered security review GitHub Action using Claude to analyze code changes for security vulnerabilities'
 author: 'Anthropic'
@@ -24,8 +31,13 @@ inputs:
     default: '20'
   
   claude-api-key:
-    description: 'Anthropic Claude API key for security analysis'
-    required: true
+    description: 'Anthropic Claude API key for security analysis (either this or claude-oauth-token is required)'
+    required: false
+    default: ''
+
+  claude-oauth-token:
+    description: 'Claude Code OAuth token (from `claude setup-token`, Claude subscription) — alternative to claude-api-key. If both are set, the API key takes precedence in the Claude CLI.'
+    required: false
     default: ''
 
   claude-model:
@@ -182,7 +194,8 @@ runs:
         GITHUB_REPOSITORY: ${{ github.repository }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         ANTHROPIC_API_KEY: ${{ inputs.claude-api-key }}
-        ENABLE_CLAUDE_FILTERING: 'true' 
+        CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude-oauth-token }}
+        ENABLE_CLAUDE_FILTERING: 'true'
         EXCLUDE_DIRECTORIES: ${{ inputs.exclude-directories }}
         FALSE_POSITIVE_FILTERING_INSTRUCTIONS: ${{ inputs.false-positive-filtering-instructions }}
         CUSTOM_SECURITY_SCAN_INSTRUCTIONS: ${{ inputs.custom-security-scan-instructions }}
@@ -203,13 +216,13 @@ runs:
           exit 0
         fi
         
-        # Validate API key is provided
-        if [ -z "$ANTHROPIC_API_KEY" ]; then
-          echo "::error::ANTHROPIC_API_KEY is not set. Please provide the claude-api-key input to the action."
-          echo "Example usage:"
-          echo "  - uses: anthropics/claude-code-security-reviewer@main"
-          echo "    with:"
-          echo "      claude-api-key: \$\{{ secrets.ANTHROPIC_API_KEY }}"
+        # Fork auth patch: accept EITHER a static API key OR a Claude Code
+        # OAuth token (subscription auth). Fail CLOSED when neither is set.
+        # If both are set, the Claude CLI prefers ANTHROPIC_API_KEY — so a dead
+        # key must be removed from the workflow/secrets, not left alongside a
+        # working token.
+        if [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+          echo "::error::Neither ANTHROPIC_API_KEY nor CLAUDE_CODE_OAUTH_TOKEN is set. Provide the claude-api-key or claude-oauth-token input to the action."
           exit 1
         fi
                 

@@ -323,10 +323,15 @@ class SimpleClaudeRunner:
             )
             
             if result.returncode == 0:
-                # Also check if API key is configured
+                # Fork auth patch: accept either a static API key or a
+                # Claude Code OAuth token (subscription auth). The claude CLI
+                # subprocess inherits this environment and honours both; the
+                # SDK-based false-positive filtering additionally requires the
+                # API key and degrades to hard-rules-only without it.
                 api_key = os.environ.get('ANTHROPIC_API_KEY', '')
-                if not api_key:
-                    return False, "ANTHROPIC_API_KEY environment variable is not set"
+                oauth_token = os.environ.get('CLAUDE_CODE_OAUTH_TOKEN', '')
+                if not api_key and not oauth_token:
+                    return False, "Neither ANTHROPIC_API_KEY nor CLAUDE_CODE_OAUTH_TOKEN environment variable is set"
                 return True, ""
             else:
                 error_msg = f"Claude Code returned exit code {result.returncode}"
