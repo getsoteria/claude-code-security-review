@@ -78,7 +78,8 @@ runs:
       if: github.event_name == 'pull_request'
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0 pinned to commit hash
       with:
-        path: .claudecode-marker
+        # Kept outside the checkout so a marker committed in the pull request is never trusted
+        path: ${{ runner.temp }}/claudecode-marker
         key: claudecode-${{ github.repository_id }}-pr-${{ github.event.pull_request.number }}-${{ github.sha }}
         restore-keys: |
           claudecode-${{ github.repository_id }}-pr-${{ github.event.pull_request.number }}-
@@ -89,6 +90,7 @@ runs:
       env:
         PR_NUMBER: ${{ github.event.pull_request.number }}
         RUN_EVERY_COMMIT: ${{ inputs.run-every-commit }}
+        MARKER_FILE: ${{ runner.temp }}/claudecode-marker/marker.json
       run: |
         # Check if ClaudeCode should be enabled
         ENABLE_CLAUDECODE="true"
@@ -101,10 +103,10 @@ runs:
 
           # Now check cache - if ClaudeCode has already run, disable unless run-every-commit is true
           # Check if marker file exists (cache may have been restored from a different SHA)
-          if [ "$RUN_EVERY_COMMIT" != "true" ] && [ -f ".claudecode-marker/marker.json" ]; then
+          if [ "$RUN_EVERY_COMMIT" != "true" ] && [ -f "$MARKER_FILE" ]; then
             echo "ClaudeCode has already run on PR #$PR_NUMBER (found marker file), forcing disable to avoid false positives"
             ENABLE_CLAUDECODE="false"
-          elif [ "$RUN_EVERY_COMMIT" == "true" ] && [ -f ".claudecode-marker/marker.json" ]; then
+          elif [ "$RUN_EVERY_COMMIT" == "true" ] && [ -f "$MARKER_FILE" ]; then
             echo "ClaudeCode has already run on PR #$PR_NUMBER but run-every-commit is enabled, running again"
           elif [ "$ENABLE_CLAUDECODE" == "true" ]; then
             echo "ClaudeCode will run for PR #$PR_NUMBER (first run)"
@@ -130,10 +132,11 @@ runs:
         SHA: ${{ github.sha }}
         RUN_ID: ${{ github.run_id }}
         RUN_NUMBER: ${{ github.run_number }}
+        MARKER_DIR: ${{ runner.temp }}/claudecode-marker
       run: |
         # Create a reservation marker immediately to prevent other concurrent runs
-        mkdir -p .claudecode-marker
-        cat > .claudecode-marker/marker.json << EOF
+        mkdir -p "$MARKER_DIR"
+        cat > "$MARKER_DIR/marker.json" << EOF
         {
           "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
           "repository_id": "$REPOSITORY_ID",
@@ -151,7 +154,7 @@ runs:
       if: steps.claudecode-check.outputs.enable_claudecode == 'true' && github.event_name == 'pull_request'
       uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0 pinned to commit hash
       with:
-        path: .claudecode-marker
+        path: ${{ runner.temp }}/claudecode-marker
         key: claudecode-${{ github.repository_id }}-pr-${{ github.event.pull_request.number }}-${{ github.sha }}
     
     - name: Set up Node.js
@@ -189,13 +192,22 @@ runs:
         CLAUDE_MODEL: ${{ inputs.claude-model }}
         CLAUDECODE_TIMEOUT: ${{ inputs.claudecode-timeout }}
         ACTION_PATH: ${{ github.action_path }}
+        RESULTS_DIR: ${{ runner.temp }}/security-review-results
       run: |
         echo "Running ClaudeCode AI security analysis..."
         echo "----------------------------------------"
         
+        # Results live outside the checkout so files committed in the pull request
+        # (including symlinks) can never be written through or uploaded as results
+        rm -rf "$RESULTS_DIR"
+        mkdir -p "$RESULTS_DIR"
+        RESULTS_FILE="$RESULTS_DIR/claudecode-results.json"
+        ERROR_LOG="$RESULTS_DIR/claudecode-error.log"
+        FINDINGS_FILE="$RESULTS_DIR/findings.json"
+        
         # Initialize outputs
         echo "findings_count=0" >> $GITHUB_OUTPUT
-        echo "results_file=claudecode/claudecode-results.json" >> $GITHUB_OUTPUT
+        echo "results_file=$RESULTS_FILE" >> $GITHUB_OUTPUT
         
         # Skip ClaudeCode if not a PR
         if [ "${{ github.event_name }}" != "pull_request" ]; then
@@ -239,7 +251,7 @@ runs:
         echo "Updated PYTHONPATH: $PYTHONPATH"
         
         # Run from the action root directory so Python can find the claudecode module
-        python -u claudecode/github_action_audit.py > claudecode/claudecode-results.json 2>claudecode/claudecode-error.log || CLAUDECODE_EXIT_CODE=$?
+        python -u claudecode/github_action_audit.py > "$RESULTS_FILE" 2>"$ERROR_LOG" || CLAUDECODE_EXIT_CODE=$?
         
         if [ -n "$CLAUDECODE_EXIT_CODE" ]; then
           echo "::warning::ClaudeCode exited with code $CLAUDECODE_EXIT_CODE"
@@ -248,58 +260,46 @@ runs:
         fi
         
         # Parse ClaudeCode results and count findings regardless of exit code
-        if [ -f claudecode/claudecode-results.json ]; then
-          FILE_SIZE=$(wc -c < claudecode/claudecode-results.json)
+        if [ -f "$RESULTS_FILE" ]; then
+          FILE_SIZE=$(wc -c < "$RESULTS_FILE")
           echo "ClaudeCode results file size: $FILE_SIZE bytes"
           
           # Check if file is empty or too small
           if [ "$FILE_SIZE" -lt 2 ]; then
             echo "::warning::ClaudeCode results file is empty or invalid (size: $FILE_SIZE bytes)"
             echo "::warning::ClaudeCode may have failed silently. Check claudecode-error.log"
-            if [ -f claudecode/claudecode-error.log ]; then
+            if [ -f "$ERROR_LOG" ]; then
               echo "Error log contents:"
-              cat claudecode/claudecode-error.log
+              cat "$ERROR_LOG"
             fi
             echo "findings_count=0" >> $GITHUB_OUTPUT
           else
             echo "ClaudeCode results preview:"
-            head -n 300 claudecode/claudecode-results.json || echo "Unable to preview results"
+            head -n 300 "$RESULTS_FILE" || echo "Unable to preview results"
                         
             # Check if the result is an error
-            if jq -e '.error' claudecode/claudecode-results.json > /dev/null 2>&1; then
-              ERROR_MSG=$(jq -r '.error' claudecode/claudecode-results.json)
+            if jq -e '.error' "$RESULTS_FILE" > /dev/null 2>&1; then
+              ERROR_MSG=$(jq -r '.error' "$RESULTS_FILE")
               echo "::warning::ClaudeCode error: $ERROR_MSG"
               echo "findings_count=0" >> $GITHUB_OUTPUT
             else
               # Use -r to get raw output and handle potential null/missing findings array
-              CLAUDECODE_FINDINGS_COUNT=$(jq -r '.findings | if . == null then 0 else length end' claudecode/claudecode-results.json 2>/dev/null || echo "0")
+              CLAUDECODE_FINDINGS_COUNT=$(jq -r '.findings | if . == null then 0 else length end' "$RESULTS_FILE" 2>/dev/null || echo "0")
               echo "::debug::Extracted ClaudeCode findings count: $CLAUDECODE_FINDINGS_COUNT"
               echo "findings_count=$CLAUDECODE_FINDINGS_COUNT" >> $GITHUB_OUTPUT
               echo "ClaudeCode found $CLAUDECODE_FINDINGS_COUNT security issues"
               
               # Also create findings.json for PR comment script
-              jq '.findings // []' claudecode/claudecode-results.json > findings.json || echo '[]' > findings.json
+              jq '.findings // []' "$RESULTS_FILE" > "$FINDINGS_FILE" || echo '[]' > "$FINDINGS_FILE"
             fi
           fi
         else
           echo "::warning::ClaudeCode results file not found"
-          if [ -f claudecode/claudecode-error.log ]; then
+          if [ -f "$ERROR_LOG" ]; then
             echo "Error log contents:"
-            cat claudecode/claudecode-error.log
+            cat "$ERROR_LOG"
           fi
           echo "findings_count=0" >> $GITHUB_OUTPUT
-        fi
-        
-        # Always copy files to workspace root regardless of the outcome
-        # This ensures artifact upload and PR commenting can find them
-        if [ -f findings.json ]; then
-          cp findings.json ${{ github.workspace }}/findings.json || true
-        fi
-        if [ -f claudecode/claudecode-results.json ]; then
-          cp claudecode/claudecode-results.json ${{ github.workspace }}/claudecode-results.json || true
-        fi
-        if [ -f claudecode/claudecode-error.log ]; then
-          cp claudecode/claudecode-error.log ${{ github.workspace }}/claudecode-error.log || true
         fi
         
         echo "::endgroup::"
@@ -310,10 +310,7 @@ runs:
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2 pinned to commit hash
       with:
         name: security-review-results
-        path: |
-          findings.json
-          claudecode-results.json
-          claudecode-error.log
+        path: ${{ runner.temp }}/security-review-results/
         retention-days: 7
         if-no-files-found: ignore
     
@@ -325,6 +322,7 @@ runs:
         CLAUDECODE_FINDINGS: ${{ steps.claudecode-scan.outputs.findings_count }}
         SILENCE_CLAUDECODE_COMMENTS: ${{ steps.claudecode-check.outputs.silence_claudecode_comments }}
         ACTION_PATH: ${{ github.action_path }}
+        FINDINGS_FILE: ${{ runner.temp }}/security-review-results/findings.json
       run: |
         node "$ACTION_PATH/scripts/comment-pr-findings.js"
 
