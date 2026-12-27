@@ -246,6 +246,24 @@ class TestEvaluationEngine:
             assert error is not None
             assert "Exit code 1" in error
     
+    @patch('subprocess.run')
+    def test_gh_token_is_passed_only_to_audit_subprocess(self, mock_run):
+        """A token read from gh reaches the audit script, not the evaluator's environment."""
+        with patch.dict(os.environ, {'ANTHROPIC_API_KEY': 'test-key'}, clear=True):
+            mock_run.side_effect = [
+                Mock(returncode=0, stdout="test-gh-token\n"),  # gh auth token
+                Mock(returncode=0, stdout='{"findings": []}', stderr=""),  # SAST audit
+            ]
+            
+            engine = EvaluationEngine()
+            assert 'GITHUB_TOKEN' not in os.environ
+            
+            engine._run_sast_audit(EvalCase("owner/repo", 123), "/repo/path")
+            assert 'GITHUB_TOKEN' not in os.environ
+        
+        audit_env = mock_run.call_args_list[1][1]['env']
+        assert audit_env['GITHUB_TOKEN'] == 'test-gh-token'
+    
     @patch.object(EvaluationEngine, '_setup_repository')
     @patch.object(EvaluationEngine, '_run_sast_audit')
     @patch.object(EvaluationEngine, '_cleanup_worktree')

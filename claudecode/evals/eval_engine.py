@@ -87,7 +87,6 @@ class EvaluationEngine:
                                       capture_output=True, text=True, timeout=TIMEOUT_GIT_OPERATION)
                 if result.returncode == 0:
                     self.github_token = result.stdout.strip()
-                    os.environ['GITHUB_TOKEN'] = self.github_token
                     self.log("Retrieved GitHub token from gh CLI")
             except (subprocess.SubprocessError, FileNotFoundError) as e:
                 self.log(f"Could not retrieve GitHub token from gh CLI: {e}")
