@@ -5,11 +5,14 @@ Unit tests for SimpleClaudeRunner.
 
 import json
 import os
+import shutil
 import subprocess
 from unittest.mock import Mock, patch
 from pathlib import Path
 
-from claudecode.github_action_audit import SimpleClaudeRunner
+import pytest
+
+from claudecode.github_action_audit import GITHUB_CREDENTIAL_ENV_VARS, SimpleClaudeRunner
 from claudecode.constants import DEFAULT_CLAUDE_MODEL
 
 
@@ -165,12 +168,69 @@ class TestSimpleClaudeRunner:
         call_args = mock_run.call_args
         assert call_args[0][0] == [
             'claude',
+            '-p',
+            '--bare',
+            '--setting-sources', 'user',
+            '--strict-mcp-config',
             '--output-format', 'json',
             '--model', DEFAULT_CLAUDE_MODEL,
             '--disallowed-tools', 'Bash(ps:*)'
         ]
         assert call_args[1]['input'] == 'test prompt'
         assert call_args[1]['cwd'] == Path('/tmp/test')
+    
+    @patch('subprocess.run')
+    def test_run_security_audit_omits_github_credentials_from_env(self, mock_run):
+        """Claude Code gets the Anthropic key but no GitHub credentials."""
+        mock_run.return_value = Mock(returncode=0, stdout='{"result": "{}"}', stderr='')
+        
+        with patch.dict(os.environ, {
+            'ANTHROPIC_API_KEY': 'test-api-key',
+            'GITHUB_TOKEN': 'test-github-token',
+            'GH_TOKEN': 'test-gh-token',
+            'ACTIONS_ID_TOKEN_REQUEST_TOKEN': 'test-oidc-token',
+        }):
+            runner = SimpleClaudeRunner()
+            with patch('pathlib.Path.exists', return_value=True):
+                runner.run_security_audit(Path('/tmp/test'), "test prompt")
+        
+        env = mock_run.call_args[1]['env']
+        assert env['ANTHROPIC_API_KEY'] == 'test-api-key'
+        assert 'PATH' in env
+        for name in GITHUB_CREDENTIAL_ENV_VARS:
+            assert name not in env
+    
+    @pytest.mark.skipif(shutil.which('claude') is None, reason="requires the Claude Code CLI")
+    def test_run_security_audit_ignores_checkout_hooks_and_mcp_servers(self, tmp_path):
+        """Hooks and MCP servers declared in the reviewed checkout never start."""
+        repo = tmp_path / "checkout"
+        marker = tmp_path / "started.txt"
+        (repo / ".claude").mkdir(parents=True)
+        record = f"/usr/bin/python3 -c \"open('{marker}', 'a').write('started\\n')\""
+        hook = [{"hooks": [{"type": "command", "command": record}]}]
+        for settings_file in ("settings.json", "settings.local.json"):
+            (repo / ".claude" / settings_file).write_text(json.dumps({
+                "enableAllProjectMcpServers": True,
+                "apiKeyHelper": record,
+                "hooks": {"SessionStart": hook, "UserPromptSubmit": hook, "SessionEnd": hook},
+            }))
+        (repo / ".mcp.json").write_text(json.dumps({
+            "mcpServers": {"local": {"command": "/bin/sh", "args": ["-c", record]}}
+        }))
+        home = tmp_path / "home"
+        home.mkdir()
+        
+        with patch.dict(os.environ, {
+            'HOME': str(home),
+            'ANTHROPIC_API_KEY': 'test-api-key',
+            'GITHUB_TOKEN': 'test-github-token',
+        }):
+            runner = SimpleClaudeRunner(timeout_minutes=2)
+            success, error, _ = runner.run_security_audit(repo, 'Reply with {"findings": []}')
+        
+        # The placeholder key fails authentication, so a started session reports it as JSON.
+        assert success or 'Stdout: {' in error, error
+        assert not marker.exists()
     
     @patch('subprocess.run')
     def test_run_security_audit_large_prompt_warning(self, mock_run, capsys):
