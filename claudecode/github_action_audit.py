@@ -186,6 +186,34 @@ class GitHubActionClient:
         return ''.join(filtered_sections)
 
 
+# The reviewed checkout is untrusted: Claude Code must not load its project
+# settings, hooks, skills or MCP servers, all of which can run commands at startup.
+CLAUDE_ISOLATION_ARGS = [
+    '--bare',
+    '--setting-sources', 'user',
+    '--strict-mcp-config',
+]
+
+# The Python client already authenticates GitHub API calls; Claude Code needs none of these.
+GITHUB_CREDENTIAL_ENV_VARS = (
+    'GITHUB_TOKEN',
+    'GH_TOKEN',
+    'GH_ENTERPRISE_TOKEN',
+    'GITHUB_ENTERPRISE_TOKEN',
+    'ACTIONS_RUNTIME_TOKEN',
+    'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
+    'ACTIONS_ID_TOKEN_REQUEST_URL',
+)
+
+
+def build_claude_env() -> Dict[str, str]:
+    """Environment for the Claude Code process that reviews an untrusted checkout."""
+    return {
+        name: value for name, value in os.environ.items()
+        if name not in GITHUB_CREDENTIAL_ENV_VARS
+    }
+
+
 class SimpleClaudeRunner:
     """Simplified Claude Code runner for GitHub Actions."""
     
@@ -223,10 +251,13 @@ class SimpleClaudeRunner:
             # Use stdin for prompt to avoid "argument list too long" error
             cmd = [
                 'claude',
+                '-p',
+                *CLAUDE_ISOLATION_ARGS,
                 '--output-format', 'json',
                 '--model', DEFAULT_CLAUDE_MODEL,
                 '--disallowed-tools', 'Bash(ps:*)'
             ]
+            env = build_claude_env()
             
             # Run Claude Code with retry logic
             NUM_RETRIES = 3
@@ -235,6 +266,7 @@ class SimpleClaudeRunner:
                     cmd,
                     input=prompt,  # Pass prompt via stdin
                     cwd=repo_dir,
+                    env=env,
                     capture_output=True,
                     text=True,
                     timeout=self.timeout_seconds
